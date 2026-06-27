@@ -1,0 +1,33 @@
+{
+  "name": "iphone-data-revive",
+  "version": "0.1.0",
+  "private": true,
+  "description": "Reconstruct a recovered iPhone backup into a browsable, searchable archive of a digital life.",
+  "license": "MIT",
+  "workspaces": [
+    "packages/*",
+    "packages/plugins/*",
+    "apps/*"
+  ],
+  "scripts": {
+    "inventory": "node --import tsx scripts/inventory.ts",
+    "extract-app": "node --import tsx scripts/extract-app.ts",
+    "restore": "node --import tsx scripts/restore.ts",
+    "run-plugin": "node --import tsx scripts/run-plugin.ts",
+    "backend": "node --import tsx apps/backend/src/server.ts",
+    "typecheck": "tsc -b --pretty",
+    "test": "node --test --import tsx packages/**/*.test.ts"
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "tsx": "^4.19.0",
+    "typescript": "^5.6.0"
+  },
+  "dependencies": {
+    "bplist-parser": "^0.3.2",
+    "sql.js": "^1.12.0"
+  }
+}

@@ -1,0 +1,14 @@
+node_modules/
+dist/
+*.tsbuildinfo
+
+# Recovered / decrypted data must never be committed (contains private user data)
+output/
+backup/
+
+# Secrets — the backup password must never be committed
+.env
+.env.*
+secrets.local*
+
+.DS_Store

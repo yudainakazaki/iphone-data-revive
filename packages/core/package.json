@@ -1,0 +1,19 @@
+{
+  "name": "@idr/core",
+  "version": "0.1.0",
+  "private": true,
+  "description": "App-agnostic core: iOS backup decryption, Manifest parsing, filesystem reconstruction.",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "dependencies": {
+    "bplist-parser": "^0.3.2",
+    "sql.js": "^1.12.0"
+  },
+  "devDependencies": {
+    "@types/sql.js": "^1.4.9"
+  }
+}

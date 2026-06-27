@@ -1,0 +1,10 @@
+{
+  "files": [],
+  "references": [
+    { "path": "./packages/core" },
+    { "path": "./packages/plugin-api" },
+    { "path": "./packages/plugins/airbnb" },
+    { "path": "./packages/plugins/accounts" },
+    { "path": "./apps/backend" }
+  ]
+}
