@@ -2,7 +2,14 @@ import { basename } from "node:path";
 import { SqliteDb, type ManifestFileRow } from "@idr/core";
 import type { AppPlugin, PluginContext, PluginResult } from "@idr/plugin-api";
 import { extractText, messageKind, safeParseJson } from "./content.js";
-import { parseReservation, hostProfileUrlFor, type Reservation } from "./reservations.js";
+import {
+  isReviewReminder,
+  parseInboxPost,
+  reminderFromPost,
+  type InboxPost,
+  type ReviewsExport,
+} from "./posts.js";
+import { parseReservation, hostProfileUrlFor, nightsBetween, messagingThreadIdFromBlob, type Reservation } from "./reservations.js";
 
 interface UserInfo {
   id: string;
@@ -33,6 +40,8 @@ interface Booking {
 
 interface Conversation {
   id: string;
+  /** Inbox thread id when linked (`guest_inbox` / `host_inbox` row id). */
+  inboxThreadId: string | null;
   counterpart: UserInfo | null;
   participants: UserInfo[];
   booking: Booking;
@@ -45,6 +54,7 @@ interface Conversation {
 
 interface InboxEntry {
   threadId: string;
+  messagingThreadId: string | null;
   label: string | null;
   lastMessage: string | null;
   lastMessageAt: string | null;
@@ -238,6 +248,7 @@ export const airbnbPlugin: AppPlugin = {
 
       conversations.push({
         id: tid,
+        inboxThreadId: null,
         counterpart,
         participants,
         booking,
@@ -252,9 +263,15 @@ export const airbnbPlugin: AppPlugin = {
 
     // Inbox snapshot (full conversation list as the user saw it) + reservations.
     const inbox: InboxEntry[] = [];
+    const inboxPosts: InboxPost[] = [];
     const reservationsById = new Map<string, Reservation>();
-    const fullHistoryIds = new Set(conversations.filter((c) => c.messageCount > 0).map((c) => c.id));
+    let fullHistoryIds = new Set(conversations.filter((c) => c.messageCount > 0).map((c) => c.id));
     const ownerFirstName = ownerId ? users.get(ownerId)?.name ?? null : null;
+    const ownerContext = ownerId
+      ? { id: ownerId, avatarUrl: users.get(ownerId)?.avatarUrl ?? null }
+      : null;
+    const inboxToMessaging = new Map<string, string>();
+    const messagingToInbox = new Map<string, string>();
     for (const row of files.filter(isInboxDb)) {
       const src = basename(row.relativePath);
       const role: InboxEntry["role"] = src.startsWith("guest") ? "guest" : src.startsWith("host") ? "host" : "unknown";
@@ -276,8 +293,16 @@ export const airbnbPlugin: AppPlugin = {
           thread_json_string: string | null;
         }>("SELECT id, label, unread_flag, last_message, last_message_at, thread_json_string FROM threads")) {
           const threadId = String(t.id);
+          const messagingId = t.thread_json_string
+            ? messagingThreadIdFromBlob(t.thread_json_string)
+            : null;
+          if (messagingId) {
+            inboxToMessaging.set(threadId, messagingId);
+            messagingToInbox.set(messagingId, threadId);
+          }
           inbox.push({
             threadId,
+            messagingThreadId: messagingId,
             label: t.label ?? null,
             lastMessage: t.last_message ?? null,
             lastMessageAt: t.last_message_at ?? null,
@@ -288,7 +313,7 @@ export const airbnbPlugin: AppPlugin = {
           });
 
           if (t.thread_json_string) {
-            const res = parseReservation(threadId, role, t.thread_json_string, ownerFirstName);
+            const res = parseReservation(threadId, role, t.thread_json_string, ownerFirstName, ownerContext);
             if (res) {
               res.hasConversation = fullHistoryIds.has(threadId);
               // Prefer the entry with a confirmation code if the thread appears twice.
@@ -299,11 +324,126 @@ export const airbnbPlugin: AppPlugin = {
             }
           }
         }
+
+        if (db.hasTable("posts")) {
+          for (const p of db.all<{
+            id: string;
+            thread_id: string;
+            user_id: string;
+            created_at: string | null;
+            post_json_string: string | null;
+          }>("SELECT id, thread_id, user_id, created_at, post_json_string FROM posts")) {
+            const post = parseInboxPost(p, src);
+            if (post) inboxPosts.push(post);
+          }
+        }
       } finally {
         db.close();
       }
     }
     inbox.sort((a, b) => (b.lastMessageAt ?? "").localeCompare(a.lastMessageAt ?? ""));
+
+    // Merge inbox posts into conversations (often the only copy for some threads).
+    const convoIndex = new Map(conversations.map((c) => [c.id, c] as const));
+    for (const post of inboxPosts) {
+      const text = post.text ?? post.statusText;
+      if (!text) continue;
+
+      let convo = convoIndex.get(post.threadId);
+      if (!convo) {
+        convo = {
+          id: post.threadId,
+          inboxThreadId: post.threadId,
+          counterpart: null,
+          participants: [],
+          booking: { listingId: null, listingUrl: null, checkIn: post.checkIn, checkOut: post.checkOut, sidebarType: null },
+          messageCount: 0,
+          firstMessageAt: null,
+          lastMessageAt: null,
+          messages: [],
+          sources: [post.source],
+        };
+        conversations.push(convo);
+        convoIndex.set(post.threadId, convo);
+      } else if (!convo.sources.includes(post.source)) {
+        convo.sources.push(post.source);
+      }
+
+      const msg: Message = {
+        id: `inbox-post:${post.id}`,
+        threadId: post.threadId,
+        senderId: post.senderId,
+        senderName: users.get(post.senderId)?.name ?? null,
+        isOwner: ownerId !== null && post.senderId === ownerId,
+        type: post.statusText && !post.text ? "event_description" : "text",
+        kind: post.text ? "message" : "system",
+        text,
+        timestamp: post.createdAt,
+        source: `${post.source}#posts`,
+      };
+      if (!convo.messages.some((m) => m.id === msg.id)) {
+        convo.messages.push(msg);
+      }
+    }
+    for (const c of conversations) {
+      c.messages.sort((a, b) => (a.timestamp ?? "").localeCompare(b.timestamp ?? ""));
+      c.messageCount = c.messages.length;
+      c.firstMessageAt = c.messages[0]?.timestamp ?? null;
+      c.lastMessageAt = c.messages[c.messages.length - 1]?.timestamp ?? null;
+    }
+    fullHistoryIds = new Set(conversations.filter((c) => c.messageCount > 0).map((c) => c.id));
+    for (const entry of inbox) entry.hasFullHistory = fullHistoryIds.has(entry.threadId);
+
+    // Review reminders + reservation link ids from inbox posts.
+    const reviewReminders = inboxPosts.filter(isReviewReminder).map((p) => reminderFromPost(p, ownerId));
+    for (const rem of reviewReminders) {
+      const res = reservationsById.get(rem.threadId);
+      if (!res) continue;
+      res.reviewReminderAt = rem.reminderAt;
+      res.reviewReminderText = rem.reminderText;
+      res.reservationLinkId = rem.reservationLinkId;
+      if (!res.hostId && rem.hostId) {
+        res.hostId = rem.hostId;
+        res.hostProfileUrl = hostProfileUrlFor(rem.hostId);
+      }
+    }
+
+    const confirmedByInbox = new Map<string, string>();
+    const confirmedByMessaging = new Map<string, string>();
+    for (const bucket of messagesByThread.values()) {
+      for (const msg of bucket.values()) {
+        if (!msg.text?.includes("Booking confirmed") || !msg.timestamp) continue;
+        if (!confirmedByMessaging.has(msg.threadId)) confirmedByMessaging.set(msg.threadId, msg.timestamp);
+      }
+    }
+    for (const post of inboxPosts) {
+      const label = post.statusText ?? post.text ?? "";
+      if (!label.includes("Booking confirmed") || !post.createdAt) continue;
+      if (!confirmedByInbox.has(post.threadId)) confirmedByInbox.set(post.threadId, post.createdAt);
+    }
+    for (const res of reservationsById.values()) {
+      const confirmed =
+        (res.messagingThreadId ? confirmedByMessaging.get(res.messagingThreadId) : undefined) ??
+        confirmedByInbox.get(res.threadId) ??
+        null;
+      if (confirmed) {
+        res.bookedAt = confirmed;
+        res.bookedAtSource = "confirmed";
+      }
+    }
+
+    for (const res of reservationsById.values()) {
+      res.hasConversation = fullHistoryIds.has(res.threadId);
+      if (!res.hasConversation && res.messagingThreadId) {
+        res.hasConversation = fullHistoryIds.has(res.messagingThreadId);
+      }
+    }
+
+    // Link messaging conversations back to their inbox thread + confirmed stay.
+    for (const c of conversations) {
+      c.inboxThreadId = messagingToInbox.get(c.id) ?? c.inboxThreadId;
+      if (!c.inboxThreadId && inboxToMessaging.has(c.id)) c.inboxThreadId = c.id;
+    }
 
     // Enrich reservations with listing context recovered from the messaging-core
     // conversation (the inbox blob and the message thread sometimes each hold
@@ -318,7 +458,7 @@ export const airbnbPlugin: AppPlugin = {
       if (cp.name) hostIdByName.set(cp.name, cp.id);
     }
     for (const res of reservationsById.values()) {
-      const booking = bookingByThread.get(res.threadId);
+      const booking = bookingByThread.get(res.messagingThreadId ?? "") ?? bookingByThread.get(res.threadId);
       if (booking) {
         if (!res.listingId && booking.listingId) {
           res.listingId = booking.listingId;
@@ -327,17 +467,62 @@ export const airbnbPlugin: AppPlugin = {
         if (!res.checkIn && booking.checkIn) res.checkIn = booking.checkIn;
         if (!res.checkOut && booking.checkOut) res.checkOut = booking.checkOut;
       }
+      if (res.checkIn && res.checkOut) res.nights = nightsBetween(res.checkIn, res.checkOut);
       if (!res.hostId) {
+        const convoId = res.messagingThreadId ?? res.threadId;
         res.hostId =
+          hostIdByThread.get(convoId) ??
           hostIdByThread.get(res.threadId) ??
           (res.hostName ? hostIdByName.get(res.hostName) ?? null : null);
       }
       if (res.hostId) res.hostProfileUrl = hostProfileUrlFor(res.hostId);
     }
 
+    // Prefer messaging-thread host avatar when inbox cache picked the guest photo.
+    const ownerAvatarUrl = ownerContext?.avatarUrl ?? null;
+    for (const res of reservationsById.values()) {
+      const wrongHostPhoto = ownerAvatarUrl && res.hostThumbnailUrl === ownerAvatarUrl;
+      if (!wrongHostPhoto && res.hostThumbnailUrl) continue;
+      const convoId = res.messagingThreadId ?? res.threadId;
+      const cp = conversations.find((c) => c.id === convoId)?.counterpart;
+      if (cp?.avatarUrl && cp.avatarUrl !== ownerAvatarUrl) {
+        res.hostThumbnailUrl = cp.avatarUrl;
+        if (!res.hostId && cp.id !== ownerId) {
+          res.hostId = cp.id;
+          res.hostProfileUrl = hostProfileUrlFor(cp.id);
+        }
+      } else if (wrongHostPhoto) {
+        res.hostThumbnailUrl = null;
+      }
+    }
+
+    // Prefer confirmed inbox stay dates over pre-booking sidebar dates on conversations.
+    for (const c of conversations) {
+      const inboxId = c.inboxThreadId ?? c.id;
+      const res = reservationsById.get(inboxId);
+      if (!res?.confirmationCode) continue;
+      c.inboxThreadId = inboxId;
+      c.booking = {
+        listingId: res.listingId ?? c.booking.listingId,
+        listingUrl: res.listingUrl ?? c.booking.listingUrl,
+        checkIn: res.checkIn,
+        checkOut: res.checkOut,
+        sidebarType: c.booking.sidebarType ?? "GUEST_POSTBOOKING",
+      };
+    }
+
     const reservations = [...reservationsById.values()].sort((a, b) =>
       (b.checkIn ?? "").localeCompare(a.checkIn ?? ""),
     );
+
+    const reviews: ReviewsExport = {
+      note:
+        "No written review text or star ratings are cached in this backup. Airbnb stores reviews server-side; the app only retained a system “Leave a review” reminder for one stay plus inbox message posts.",
+      written: [],
+      received: [],
+      reminders: reviewReminders,
+      inboxPosts,
+    };
 
     const owner = ownerId ? users.get(ownerId) ?? { id: ownerId, name: null, avatarUrl: null } : null;
     const totalMessages = conversations.reduce((n, c) => n + c.messageCount, 0);
@@ -357,6 +542,9 @@ export const airbnbPlugin: AppPlugin = {
         reservations: reservations.length,
         confirmedBookings: reservations.filter((r) => r.confirmationCode).length,
         participants: users.size,
+        reviewReminders: reviewReminders.length,
+        reviewsWritten: 0,
+        inboxPosts: inboxPosts.length,
       },
       sources: files.filter((f) => isMessagingDb(f) || isInboxDb(f)).map((f) => f.relativePath),
     };
@@ -365,6 +553,7 @@ export const airbnbPlugin: AppPlugin = {
     ctx.writeJson("conversations.json", conversations);
     ctx.writeJson("inbox.json", inbox);
     ctx.writeJson("reservations.json", reservations);
+    ctx.writeJson("reviews.json", reviews);
 
     return {
       id: airbnbPlugin.id,
@@ -373,7 +562,7 @@ export const airbnbPlugin: AppPlugin = {
       view: airbnbPlugin.view,
       ok: true,
       summary: app.summary,
-      outputs: ["app.json", "conversations.json", "inbox.json", "reservations.json"],
+      outputs: ["app.json", "conversations.json", "inbox.json", "reservations.json", "reviews.json"],
       warnings,
     };
   },

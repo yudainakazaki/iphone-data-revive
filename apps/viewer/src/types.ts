@@ -49,6 +49,8 @@ export interface Message {
 
 export interface Conversation {
   id: string;
+  /** Inbox thread id when linked to a guest/host inbox row. */
+  inboxThreadId: string | null;
   counterpart: UserInfo | null;
   participants: UserInfo[];
   booking: Booking;
@@ -61,6 +63,8 @@ export interface Conversation {
 
 export interface Reservation {
   threadId: string;
+  /** Messaging-core thread id (`unified_message_thread_id`), when known. */
+  messagingThreadId: string | null;
   role: "guest" | "host" | "unknown";
   confirmationCode: string | null;
   status: string | null;
@@ -82,17 +86,55 @@ export interface Reservation {
   totalPrice: number | null;
   currency: string | null;
   canceledByHost: boolean | null;
-  createdAt: string | null;
+  threadCreatedAt: string | null;
+  bookedAt: string | null;
+  bookedAtSource: "confirmed" | "estimated" | null;
   listingThumbnailUrl: string | null;
   hostName: string | null;
   hostId: string | null;
   hostProfileUrl: string | null;
   hostThumbnailUrl: string | null;
+  reservationLinkId: string | null;
+  reviewReminderAt: string | null;
+  reviewReminderText: string | null;
   hasConversation: boolean;
+}
+
+export interface ReviewReminder {
+  threadId: string;
+  reservationLinkId: string | null;
+  reminderAt: string | null;
+  reminderText: string;
+  checkIn: string | null;
+  checkOut: string | null;
+  hostId: string | null;
+}
+
+export interface InboxPost {
+  id: string;
+  threadId: string;
+  senderId: string;
+  text: string | null;
+  statusText: string | null;
+  createdAt: string | null;
+  linkId: string | null;
+  linkType: string | null;
+  checkIn: string | null;
+  checkOut: string | null;
+  source: string;
+}
+
+export interface ReviewsExport {
+  note: string;
+  written: unknown[];
+  received: unknown[];
+  reminders: ReviewReminder[];
+  inboxPosts: InboxPost[];
 }
 
 export interface InboxEntry {
   threadId: string;
+  messagingThreadId: string | null;
   label: string | null;
   lastMessage: string | null;
   lastMessageAt: string | null;

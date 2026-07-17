@@ -16,7 +16,10 @@
  */
 
 export interface Reservation {
+  /** Inbox thread id (guest_inbox / host_inbox databases). */
   threadId: string;
+  /** Messaging-core thread id when Airbnb links the two (`unified_message_thread_id`). */
+  messagingThreadId: string | null;
   role: "guest" | "host" | "unknown";
   confirmationCode: string | null;
   status: string | null;
@@ -49,8 +52,11 @@ export interface Reservation {
   currency: string | null;
   /** Whether the stay was cancelled by the host (`is_canceled_by_host`). */
   canceledByHost: boolean | null;
-  /** When the thread/inquiry was created (ISO 8601), Airbnb's `created_at`. */
-  createdAt: string | null;
+  /** When the inbox thread record was first created (often an old inquiry — not the booking date). */
+  threadCreatedAt: string | null;
+  /** When the stay was booked, when recoverable from a “Booking confirmed” event or a tight date heuristic. */
+  bookedAt: string | null;
+  bookedAtSource: "confirmed" | "estimated" | null;
   /** Listing (place) photo URL from the inbox cache, when present. */
   listingThumbnailUrl: string | null;
   /** Best-effort counterpart (host) name: first non-owner first_name in the payload. */
@@ -61,6 +67,11 @@ export interface Reservation {
   hostProfileUrl: string | null;
   /** Host profile photo URL, when present. */
   hostThumbnailUrl: string | null;
+  /** Airbnb internal reservation link id from inbox posts, when present. */
+  reservationLinkId: string | null;
+  /** System "leave a review" prompt timestamp, when cached in inbox posts (not the review itself). */
+  reviewReminderAt: string | null;
+  reviewReminderText: string | null;
   /** True when this thread also has full recovered message history. */
   hasConversation: boolean;
 }
@@ -122,11 +133,51 @@ export function hostIdFromAvatar(url: string | null): string | null {
   return m?.[1] ?? null;
 }
 
-/** First legacy `im/users/<id>` avatar anywhere in an inbox thread blob. */
-function hostIdFromBlob(blob: string): string | null {
+export interface OwnerContext {
+  id: string | null;
+  avatarUrl: string | null;
+}
+
+/** Substrings that identify the backup owner's profile photo inside avatar URLs. */
+function ownerAvatarMarkers(owner: OwnerContext | null | undefined): string[] {
+  if (!owner) return [];
+  const markers: string[] = [];
+  if (owner.avatarUrl) markers.push(owner.avatarUrl);
+  const uuid = /\/im\/pictures\/user\/([0-9a-f-]{36})/i.exec(owner.avatarUrl ?? "");
+  if (uuid?.[1]) markers.push(uuid[1]);
+  if (owner.id) markers.push(`/im/users/${owner.id}/`);
+  return markers;
+}
+
+function isOwnerAvatar(url: string, owner: OwnerContext | null | undefined): boolean {
+  if (owner?.id && hostIdFromAvatar(url) === owner.id) return true;
+  for (const marker of ownerAvatarMarkers(owner)) {
+    if (url.includes(marker)) return true;
+  }
+  return false;
+}
+
+/** First non-owner avatar in an inbox thread blob. */
+function hostThumbnailFromBlob(blob: string, owner: OwnerContext | null | undefined): string | null {
+  const isAvatar = (u: string): boolean => /\/im\/users\//.test(u) || /\/im\/pictures\/user\//.test(u);
+  const seen = new Set<string>();
   for (const m of blob.matchAll(/"(?:thumbnail_url|picture_url)"\s*=\s*"([^"]+)"/g)) {
-    const id = hostIdFromAvatar(m[1]!);
-    if (id) return id;
+    const url = m[1]!;
+    if (url === "<null>" || !isAvatar(url) || isOwnerAvatar(url, owner)) continue;
+    if (seen.has(url)) continue;
+    seen.add(url);
+    return url;
+  }
+  return null;
+}
+
+/** First legacy `im/users/<id>` avatar that is not the backup owner. */
+function hostIdFromBlob(blob: string, owner: OwnerContext | null | undefined): string | null {
+  for (const m of blob.matchAll(/"(?:thumbnail_url|picture_url)"\s*=\s*"([^"]+)"/g)) {
+    const url = m[1]!;
+    if (isOwnerAvatar(url, owner)) continue;
+    const id = hostIdFromAvatar(url);
+    if (id && id !== owner?.id) return id;
   }
   return null;
 }
@@ -149,13 +200,46 @@ function toInt(v: string | null): number | null {
   return Number.isFinite(n) ? n : null;
 }
 
-function nightsBetween(checkIn: string | null, checkOut: string | null): number | null {
+export function nightsBetween(checkIn: string | null, checkOut: string | null): number | null {
   if (!checkIn || !checkOut) return null;
   const a = Date.parse(checkIn);
   const b = Date.parse(checkOut);
   if (!Number.isFinite(a) || !Number.isFinite(b)) return null;
   const n = Math.round((b - a) / 86_400_000);
   return n >= 0 ? n : null;
+}
+
+/** Airbnb stores a separate messaging-core thread id inside inbox thread blobs. */
+export function messagingThreadIdFromBlob(blob: string): string | null {
+  const m = /unified_message_thread_id[^0-9]*(\d+)/.exec(blob);
+  return m?.[1] ?? null;
+}
+
+/**
+ * Best-effort booking date from inbox blob timestamps near the stay.
+ * Ignores ancient `created_at` values (guest profile, first inquiry years earlier).
+ */
+export function estimateBookedAt(blob: string, checkIn: string | null, maxDaysBefore = 90): string | null {
+  if (!checkIn) return null;
+  const checkInMs = Date.parse(checkIn);
+  if (!Number.isFinite(checkInMs)) return null;
+  const windowMs = maxDaysBefore * 86_400_000;
+  const re = /"created_at"\s*=\s*"([^"]+)"/g;
+  let best: string | null = null;
+  let bestMs = -Infinity;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(blob))) {
+    const raw = m[1]!;
+    const ms = Date.parse(raw);
+    if (!Number.isFinite(ms)) continue;
+    if (ms > checkInMs) continue;
+    if (checkInMs - ms > windowMs) continue;
+    if (ms > bestMs) {
+      bestMs = ms;
+      best = raw;
+    }
+  }
+  return best;
 }
 
 /**
@@ -167,6 +251,7 @@ export function parseReservation(
   role: Reservation["role"],
   blob: string,
   ownerFirstName: string | null,
+  owner: OwnerContext | null = null,
 ): Reservation | null {
   const confirmationCode = nested(blob, "confirmation_code");
   const checkIn = nested(blob, "check_in");
@@ -205,25 +290,23 @@ export function parseReservation(
   })();
   const canceledByHostRaw = nested(blob, "is_canceled_by_host");
 
-  // Classify image URLs. Airbnb has two avatar formats — `im/users/<id>/…` and
-  // `im/pictures/user/<uuid>` — while listing photos are `im/pictures/<uuid>`
-  // with no `user/` segment.
-  const isAvatar = (u: string): boolean => /\/im\/users\//.test(u) || /\/im\/pictures\/user\//.test(u);
+  // Classify image URLs. Listing photos are `im/pictures/<uuid>` without a `user/` segment.
   let listingThumbnailUrl: string | null = null;
-  let hostThumbnailUrl: string | null = null;
   for (const m of blob.matchAll(/"(?:thumbnail_url|picture_url)"\s*=\s*"([^"]+)"/g)) {
     const url = m[1]!;
-    if (isAvatar(url)) {
-      hostThumbnailUrl ??= url;
-    } else if (/\/im\/pictures\//.test(url)) {
+    if (url === "<null>") continue;
+    const isAvatar = /\/im\/users\//.test(url) || /\/im\/pictures\/user\//.test(url);
+    if (!isAvatar && /\/im\/pictures\//.test(url)) {
       listingThumbnailUrl ??= url;
+      break;
     }
   }
-
-  const hostId = hostIdFromBlob(blob);
+  const hostThumbnailUrl = hostThumbnailFromBlob(blob, owner);
+  const hostId = hostIdFromBlob(blob, owner);
 
   return {
     threadId,
+    messagingThreadId: messagingThreadIdFromBlob(blob),
     role,
     confirmationCode,
     status: anyHashable(blob, "status_string") ?? anyHashable(blob, "status"),
@@ -248,12 +331,17 @@ export function parseReservation(
     totalPrice,
     currency: nested(blob, "native_currency"),
     canceledByHost: canceledByHostRaw === null ? null : canceledByHostRaw === "1",
-    createdAt: nested(blob, "created_at"),
+    threadCreatedAt: nested(blob, "created_at"),
+    bookedAt: null,
+    bookedAtSource: null,
     listingThumbnailUrl,
     hostName,
     hostId,
     hostProfileUrl: hostProfileUrlFor(hostId),
     hostThumbnailUrl,
+    reservationLinkId: null,
+    reviewReminderAt: null,
+    reviewReminderText: null,
     hasConversation: false,
   };
 }
