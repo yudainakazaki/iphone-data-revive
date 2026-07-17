@@ -7,6 +7,7 @@ import type {
   InboxEntry,
   MailboxCache,
   Reservation,
+  ReviewsExport,
   TablePage,
   ViewerIndex,
 } from "./types";
@@ -29,6 +30,7 @@ export const api = {
   conversations: (id: string) => getJson<Conversation[]>(`${DATA}/${id}/conversations.json`),
   inbox: (id: string) => getJson<InboxEntry[]>(`${DATA}/${id}/inbox.json`),
   reservations: (id: string) => getJson<Reservation[]>(`${DATA}/${id}/reservations.json`),
+  reviews: (id: string) => getJson<ReviewsExport>(`${DATA}/${id}/reviews.json`),
   accounts: (id: string) => getJson<Account[]>(`${DATA}/${id}/accounts.json`),
   mailboxes: (id: string) => getJson<MailboxCache[]>(`${DATA}/${id}/mailboxes.json`),
 

@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from "vue";
 import { api } from "../api";
-import type { AppManifest, Conversation, InboxEntry, Reservation } from "../types";
+import type { AppManifest, Conversation, InboxEntry, Reservation, ReviewsExport } from "../types";
 
 const props = defineProps<{ appId: string }>();
 
@@ -9,13 +9,55 @@ const manifest = ref<AppManifest | null>(null);
 const conversations = ref<Conversation[]>([]);
 const inbox = ref<InboxEntry[]>([]);
 const reservations = ref<Reservation[]>([]);
+const reviews = ref<ReviewsExport | null>(null);
 const selectedId = ref<string | null>(null);
-const tab = ref<"messages" | "trips">("messages");
+const tab = ref<"messages" | "trips" | "reviews">("messages");
 const loading = ref(true);
 
+const reservationByThread = computed(() => {
+  const m = new Map<string, Reservation>();
+  for (const r of reservations.value) {
+    m.set(r.threadId, r);
+    if (r.messagingThreadId) m.set(r.messagingThreadId, r);
+  }
+  return m;
+});
+
+/** Resolve inbox or messaging thread id to the conversation that holds message history. */
+function conversationIdForThread(threadId: string): string | null {
+  if (convoById.value.has(threadId)) return threadId;
+  const res = reservationByThread.value.get(threadId);
+  if (res?.messagingThreadId && convoById.value.has(res.messagingThreadId)) {
+    return res.messagingThreadId;
+  }
+  if (res?.threadId && convoById.value.has(res.threadId)) return res.threadId;
+  for (const e of inbox.value) {
+    if (e.threadId === threadId && e.messagingThreadId && convoById.value.has(e.messagingThreadId)) {
+      return e.messagingThreadId;
+    }
+  }
+  return null;
+}
+
 function openConversation(threadId: string) {
-  selectedId.value = threadId;
+  selectedId.value = conversationIdForThread(threadId) ?? threadId;
   tab.value = "messages";
+}
+
+function linkedReservation(convo: Conversation | null): Reservation | undefined {
+  if (!convo) return undefined;
+  const inboxId = convo.inboxThreadId ?? convo.id;
+  return reservationByThread.value.get(inboxId) ?? reservationByThread.value.get(convo.id);
+}
+
+function isInquiryBooking(convo: Conversation): boolean {
+  const res = linkedReservation(convo);
+  if (res?.confirmationCode) return false;
+  return convo.booking.sidebarType === "GUEST_PREBOOKING";
+}
+
+function tripForReminder(threadId: string): Reservation | undefined {
+  return reservationByThread.value.get(threadId);
 }
 
 function statusClass(status: string | null): string {
@@ -32,14 +74,27 @@ const convoById = computed(() => {
   return m;
 });
 
-// Merge inbox + conversations into one ordered thread list.
+// Merge inbox + conversations; dedupe when inbox row links to a messaging thread.
 const threads = computed(() => {
-  const ids = new Set<string>([...conversations.value.map((c) => c.id), ...inbox.value.map((e) => e.threadId)]);
+  const convoIds = new Set(conversations.value.map((c) => c.id));
+  const skipInbox = new Set<string>();
+  for (const e of inbox.value) {
+    if (e.messagingThreadId && convoIds.has(e.messagingThreadId)) skipInbox.add(e.threadId);
+  }
+
+  const ids = new Set<string>([
+    ...conversations.value.map((c) => c.id),
+    ...inbox.value.filter((e) => !skipInbox.has(e.threadId)).map((e) => e.threadId),
+  ]);
   const rows = [...ids].map((id) => {
     const convo = convoById.value.get(id) ?? null;
-    const entry = inbox.value.find((e) => e.threadId === id) ?? null;
+    const entry =
+      inbox.value.find((e) => e.threadId === id) ??
+      inbox.value.find((e) => e.messagingThreadId === id) ??
+      null;
+    const res = reservationByThread.value.get(id) ?? (entry ? reservationByThread.value.get(entry.threadId) : undefined);
     const title =
-      convo?.counterpart?.name ?? entry?.label ?? `Thread ${id}`;
+      convo?.counterpart?.name ?? res?.hostName ?? entry?.label ?? `Thread ${id}`;
     const preview =
       convo?.messages.filter((m) => m.kind === "message" && m.text).slice(-1)[0]?.text ??
       entry?.lastMessage ??
@@ -74,16 +129,18 @@ function fmtDay(ts: string | null): string {
 
 async function load() {
   loading.value = true;
-  const [m, c, i, r] = await Promise.all([
+  const [m, c, i, r, rv] = await Promise.all([
     api.appManifest(props.appId),
     api.conversations(props.appId),
     api.inbox(props.appId),
     api.reservations(props.appId).catch(() => [] as Reservation[]),
+    api.reviews(props.appId).catch(() => null),
   ]);
   manifest.value = m;
   conversations.value = c;
   inbox.value = i;
   reservations.value = r;
+  reviews.value = rv;
   selectedId.value = threads.value[0]?.id ?? null;
   loading.value = false;
 }
@@ -123,12 +180,99 @@ watch(() => props.appId, load);
       >
         Trips ({{ reservations.length }})
       </button>
+      <button
+        class="border-b-2 px-3 py-2 text-sm font-medium transition"
+        :class="tab === 'reviews' ? 'border-rose-500 text-rose-600' : 'border-transparent text-slate-500 hover:text-slate-700'"
+        @click="tab = 'reviews'"
+      >
+        Reviews
+        <span v-if="reviews && reviews.reminders.length" class="ml-1 text-[10px] text-slate-400">({{ reviews.reminders.length }} reminder{{ reviews.reminders.length === 1 ? "" : "s" }})</span>
+      </button>
+    </div>
+
+    <!-- Reviews -->
+    <div v-if="tab === 'reviews'" class="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-6">
+      <div class="mb-4 rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-800">
+        {{ reviews?.note ?? "Loading…" }}
+      </div>
+
+      <section v-if="reviews && reviews.reminders.length" class="mb-6">
+        <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">Review reminders (not the review itself)</h3>
+        <div class="grid gap-3 md:grid-cols-2">
+          <div
+            v-for="(rem, i) in reviews.reminders"
+            :key="i"
+            class="rounded-xl border border-slate-200 bg-white p-4 shadow-sm"
+          >
+            <p class="text-sm font-medium text-slate-900">{{ rem.reminderText }}</p>
+            <p class="mt-1 text-xs text-slate-500">
+              {{ rem.checkIn ?? "?" }} → {{ rem.checkOut ?? "?" }}
+              <span v-if="rem.reminderAt"> · {{ fmtDay(rem.reminderAt) }}</span>
+            </p>
+            <dl class="mt-2 space-y-0.5 text-xs text-slate-500">
+              <div v-if="tripForReminder(rem.threadId)?.city">
+                <span class="text-slate-400">Stay:</span> {{ tripForReminder(rem.threadId)?.city }}
+              </div>
+              <div v-if="rem.hostId"><span class="text-slate-400">Host id:</span> {{ rem.hostId }}</div>
+              <div v-if="rem.reservationLinkId"><span class="text-slate-400">Reservation link id:</span> {{ rem.reservationLinkId }}</div>
+            </dl>
+            <div class="mt-3 flex flex-wrap gap-3">
+              <a
+                v-if="tripForReminder(rem.threadId)?.hostProfileUrl"
+                :href="tripForReminder(rem.threadId)!.hostProfileUrl!"
+                target="_blank"
+                class="text-xs font-medium text-rose-600 hover:underline"
+              >Host profile →</a>
+              <a
+                v-else-if="tripForReminder(rem.threadId)?.listingUrl"
+                :href="tripForReminder(rem.threadId)!.listingUrl!"
+                target="_blank"
+                class="text-xs font-medium text-rose-600 hover:underline"
+              >Find host via listing →</a>
+              <button class="text-xs font-medium text-rose-600 hover:underline" @click="openConversation(rem.threadId)">
+                View thread →
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section v-if="reviews && reviews.inboxPosts.length" class="mb-6">
+        <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">Extra inbox messages ({{ reviews.inboxPosts.length }})</h3>
+        <p class="mb-2 text-xs text-slate-500">Recovered from the inbox <code class="rounded bg-slate-100 px-1">posts</code> table — includes host messages not stored in messaging-core.</p>
+        <div class="space-y-2">
+          <div
+            v-for="p in reviews.inboxPosts"
+            :key="p.id"
+            class="rounded-lg border border-slate-200 bg-white px-4 py-3 text-sm"
+          >
+            <div class="flex items-center justify-between gap-2 text-xs text-slate-400">
+              <span>thread {{ p.threadId }} · user {{ p.senderId }}</span>
+              <span>{{ fmt(p.createdAt) }}</span>
+            </div>
+            <p class="mt-1 whitespace-pre-wrap text-slate-700">{{ p.text ?? p.statusText }}</p>
+          </div>
+        </div>
+      </section>
+
+      <section>
+        <h3 class="mb-2 text-xs font-semibold uppercase tracking-wider text-slate-400">Written / received reviews</h3>
+        <p class="text-sm text-slate-500">
+          <template v-if="reviews && reviews.written.length === 0 && reviews.received.length === 0">
+            None cached in this backup.
+          </template>
+        </p>
+      </section>
     </div>
 
     <!-- Trips / booking history -->
-    <div v-if="tab === 'trips'" class="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-6">
+    <div v-else-if="tab === 'trips'" class="min-h-0 flex-1 overflow-y-auto bg-slate-50 p-6">
       <p class="mb-4 text-xs text-slate-500">
         Booking history reconstructed from Airbnb's inbox thread cache. Hosts/cities preserved as stored.
+        <span class="mt-1 block text-slate-400">
+          Codes like <span class="font-mono text-slate-500">HMAB83FAXS</span> are Airbnb
+          <strong class="font-normal text-slate-500">confirmation codes</strong> — the reservation reference from your booking email or receipt.
+        </span>
       </p>
       <div class="grid gap-3 md:grid-cols-2 xl:grid-cols-3">
         <div
@@ -185,8 +329,16 @@ watch(() => props.appId, load);
             </div>
             <div v-if="r.guests"><span class="text-slate-400">Guests:</span> {{ r.guests }}</div>
             <div v-else-if="r.personCapacity"><span class="text-slate-400">Sleeps:</span> up to {{ r.personCapacity }}</div>
-            <div v-if="r.createdAt"><span class="text-slate-400">Booked:</span> {{ fmtDay(r.createdAt) }}</div>
-            <div v-if="r.confirmationCode" class="pt-0.5 font-mono text-slate-600">{{ r.confirmationCode }}</div>
+            <div v-if="r.bookedAt">
+              <span class="text-slate-400">Booked:</span> {{ fmtDay(r.bookedAt) }}
+            </div>
+            <div v-if="r.reviewReminderAt" class="text-amber-700">
+              <span class="text-slate-400">Review prompt:</span> {{ r.reviewReminderText ?? "Leave a review" }} ({{ fmtDay(r.reviewReminderAt) }})
+            </div>
+            <div v-if="r.confirmationCode" class="pt-0.5">
+              <span class="text-slate-400">Confirmation code:</span>
+              <span class="font-mono text-slate-600" :title="'Airbnb reservation reference (' + r.confirmationCode + ')'">{{ r.confirmationCode }}</span>
+            </div>
           </dl>
           <div class="mt-3 flex flex-wrap items-center gap-x-3 gap-y-1">
             <a
@@ -263,20 +415,28 @@ watch(() => props.appId, load);
               </div>
             </div>
             <div
-              v-if="selected.booking.listingId || selected.booking.checkIn"
+              v-if="linkedReservation(selected)?.checkIn || selected.booking.listingId || (selected.booking.checkIn && !linkedReservation(selected)?.confirmationCode)"
               class="mt-2 flex flex-wrap items-center gap-2 text-xs"
             >
-              <span class="rounded-full bg-rose-100 px-2 py-0.5 text-rose-700">
-                {{ selected.booking.sidebarType ?? "booking" }}
+              <span
+                class="rounded-full px-2 py-0.5"
+                :class="isInquiryBooking(selected) ? 'bg-amber-100 text-amber-800' : 'bg-rose-100 text-rose-700'"
+              >
+                {{ isInquiryBooking(selected) ? "inquiry (not booked)" : (selected.booking.sidebarType ?? "booking") }}
               </span>
               <a
-                v-if="selected.booking.listingUrl"
-                :href="selected.booking.listingUrl"
+                v-if="(linkedReservation(selected)?.listingUrl ?? selected.booking.listingUrl)"
+                :href="(linkedReservation(selected)?.listingUrl ?? selected.booking.listingUrl)!"
                 target="_blank"
                 class="text-rose-600 underline"
-              >Listing #{{ selected.booking.listingId }}</a>
-              <span v-if="selected.booking.checkIn" class="text-slate-600">
-                {{ selected.booking.checkIn }} → {{ selected.booking.checkOut }}
+              >Listing #{{ linkedReservation(selected)?.listingId ?? selected.booking.listingId }}</a>
+              <span v-if="linkedReservation(selected)?.checkIn ?? selected.booking.checkIn" class="text-slate-600">
+                {{ linkedReservation(selected)?.checkIn ?? selected.booking.checkIn }}
+                →
+                {{ linkedReservation(selected)?.checkOut ?? selected.booking.checkOut }}
+                <span v-if="linkedReservation(selected)?.confirmationCode" class="text-slate-400" title="Airbnb reservation reference">
+                  · {{ linkedReservation(selected)!.confirmationCode }}
+                </span>
               </span>
             </div>
           </div>
